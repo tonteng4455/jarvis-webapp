@@ -83,6 +83,8 @@ class Query {
   neq(col, val) { this.filters.push(r => r[col] !== val); return this; }
   not(col, op, val) { if (op === 'is' && val === null) this.filters.push(r => r[col] != null); else if (op === 'eq') this.filters.push(r => r[col] !== val); return this; }
   lt(col, val) { this.filters.push(r => r[col] < val); return this; }
+  gt(col, val) { this.filters.push(r => r[col] != null && r[col] > val); return this; }
+  lte(col, val) { this.filters.push(r => r[col] != null && r[col] <= val); return this; }
   gte(col, val) { this.filters.push(r => r[col] >= val); return this; }
   or(clause) { const c = parseOrClause(clause); this.filters.push(r => matchesOr(r, c)); return this; }
   order(col, opts = {}) { this.orders.push({ col, asc: opts.ascending !== false, nullsFirst: !!opts.nullsFirst }); return this; }

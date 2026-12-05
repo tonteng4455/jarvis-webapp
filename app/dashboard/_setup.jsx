@@ -43,7 +43,7 @@ export default function SetupChecklist() {
 
   if (hidden || server === undefined || push === undefined) return null;
 
-  const google = server?.google;                       // null → unknown, leave the step out
+  const google = server?.skipGoogle && !server?.google?.connected ? null : server?.google;     // null → unknown (or "ไว้ทีหลัง" was pressed in LINE), leave the step out
   const pushStep = push.state !== 'unsupported';
   const pending = (google && !google.connected ? 1 : 0) + (pushStep && !push.on ? 1 : 0);
   if (pending === 0) return null;                      // the card colour alone never keeps this card around
