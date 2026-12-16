@@ -47,7 +47,7 @@ function matchesOr(row, conds) {
   return conds.some(({ col, op, val }) => {
     const v = row[col];
     if (op === 'is') return val === 'null' ? v == null : v === (val === 'true');
-    if (op === 'ilike') return String(v ?? '').toLowerCase().includes(val.replace(/%/g, '').toLowerCase());
+    if (op === 'ilike') return String(v ?? '').toLowerCase().includes(val.replace(/["%]/g, '').toLowerCase());
     if (op === 'gt') return v != null && v > val;
     if (op === 'eq') return String(v) === val;
     return false;
@@ -67,7 +67,8 @@ class Query {
     this.countOnly = false;
     this.upsertKey = null;
   }
-  select(_cols, opts) {
+  select(cols, opts) {
+    if (typeof cols === 'string') this.cols = cols;
     if (this.op === 'select') this.op = 'select';
     this.wantRows = true;
     if (opts?.head) this.countOnly = true;
@@ -122,6 +123,10 @@ class Query {
     return out;
   }
   _run() {
+    // MOCK_NO_PREVIEW=1 pretends note_preview.sql has not been run: asking for content_preview fails like the real API does
+    if (process.env.MOCK_NO_PREVIEW && this.op === 'select' && this.table === 'notes' && /\bcontent_preview\b/.test(this.cols || '')) {
+      return { data: null, error: { message: "Could not find the 'content_preview' column of 'notes' in the schema cache" } };
+    }
     const rows = this._rows();
     let result;
     if (this.op === 'insert') {
@@ -155,6 +160,12 @@ class Query {
     // Writes only return rows if .select() was chained; the app always
     // does when it reads them, and ignoring extras is harmless.
     result = clone(result);
+    // note_preview.sql's computed column: select=…,content_preview,… gives the first 200 characters and (as in the real database)
+    // the full text only when `content` is asked for too
+    if (this.op === 'select' && this.table === 'notes' && /\bcontent_preview\b/.test(this.cols || '')) {
+      const wantsContent = /(^|[ ,])content([ ,]|$)/.test(this.cols);
+      result = result.map(r => { const o = { ...r, content_preview: String(r.content ?? '').slice(0, 200) }; if (!wantsContent) delete o.content; return o; });
+    }
     if (this.mode === 'single') {
       if (result.length !== 1) return { data: null, error: { message: `expected 1 row, got ${result.length}` } };
       return { data: result[0], error: null };

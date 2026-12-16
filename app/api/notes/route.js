@@ -12,8 +12,37 @@ import { registerNoteImages, binImages } from '../../../lib/noteImageIndex';
 import { sanitizeNoteImages, replacedIds } from '../../../lib/noteImages';
 import { allRows, loadTreeRows, isMissingParentColumn } from '../../../lib/noteTreeDb';
 import { indexNotes } from '../../../lib/noteTree';
+import { toLightNote, searchTerm } from '../../../lib/noteLight';
 
 const LIST_COLS = 'id, title, content, category, color, images, pinned, archived, sort_order, created_at, updated_at';
+// The list carries only a preview of each note's text (content_preview = first 200 characters, computed in the database by
+// note_preview.sql) — the full text is asked for when a note is opened. Egress: a list of 300 long notes used to be megabytes.
+const LIGHT_COLS = 'id, title, content_preview, category, color, images, pinned, archived, sort_order, created_at, updated_at';
+// Which column sets this database can answer, newest first. A missing column (a .sql not run yet) is skipped and remembered for
+// the life of this worker, so the page keeps working exactly as before until the SQL is run.
+const missing = { preview: false, parent: false };
+const colsToTry = () => {
+  const out = [];
+  if (!missing.preview) { if (!missing.parent) out.push(`${LIGHT_COLS}, parent_id`); out.push(LIGHT_COLS); }
+  if (!missing.parent) out.push(`${LIST_COLS}, parent_id`);
+  out.push(LIST_COLS);
+  return out;
+};
+// run `ask(cols)` (→ { data, error }) with the best column set the database has
+async function askLight(ask) {
+  let last = { data: null, error: { message: 'no columns' } };
+  for (const cols of colsToTry()) {
+    last = await ask(cols);
+    if (!last.error) return last;
+    const msg = `${last.error.message || ''} ${last.error.details || ''}`;
+    const noPreview = /content_preview/.test(msg), noParent = isMissingParentColumn(last.error);
+    if (!noPreview && !noParent) return last;
+    if (noPreview) missing.preview = true;
+    if (noParent) missing.parent = true;
+  }
+  return last;
+}
+const lightRows = rows => (rows || []).map(toLightNote);
 
 // fingerprint of a list of notes — the same value from the full list and from the light ?stamp=1 call
 function notesStamp(rows) {
@@ -47,29 +76,42 @@ export async function GET(request) {
     return NextResponse.json({ stamp: notesStamp(rows) });
   }
 
+  // ?ids=a,b,c — the FULL text of those notes (the list only has previews): opening a note, export, convert
+  const idsParam = (searchParams.get('ids') || '').split(',').map(x => x.trim()).filter(Boolean).slice(0, 40);
+  if (idsParam.length) {
+    const { data: rows, error: idsErr } = await askLight(cols => supabase.from('notes').select(cols.replace('content_preview', 'content')).eq('user_id', session.lineUserId).in('id', idsParam));
+    if (idsErr) return NextResponse.json({ error: 'db_error' }, { status: 500 });
+    return NextResponse.json({ notes: (rows || []).map(r => ({ ...r, content: r.content ?? '', partial: false })) });
+  }
+
+  // ?q=word — search the FULL text in the database; answers with light rows (the page matches them by id)
+  if (searchParams.has('q')) {
+    const term = searchTerm(searchParams.get('q'));
+    if (!term) return NextResponse.json({ notes: [] });
+    const lim = Math.min(50, Math.max(1, parseInt(searchParams.get('limit') || '30', 10) || 30));
+    const { data: rows, error: qErr } = await askLight(cols => supabase.from('notes').select(cols).eq('user_id', session.lineUserId).eq('archived', showArchived)
+      .or(`title.ilike."%${term}%",content.ilike."%${term}%"`).order('updated_at', { ascending: false }).limit(lim));
+    if (qErr) return NextResponse.json({ error: 'db_error' }, { status: 500 });
+    return NextResponse.json({ notes: lightRows(rows) });
+  }
+
   // ?recent=N — only the N most recent notes (pinned first), for Today's "latest notes" card.
   const recent = Math.min(20, Math.max(0, parseInt(searchParams.get('recent') || '0', 10) || 0));
   if (recent > 0) {
-    const { data: rows, error: recentErr } = await supabase
-      .from('notes')
-      .select('id, title, content, category, color, images, pinned, archived, sort_order, created_at, updated_at')
-      .eq('user_id', session.lineUserId)
-      .eq('archived', false)
-      .order('pinned', { ascending: false })
-      .order('updated_at', { ascending: false })
-      .limit(recent);
+    const { data: rows, error: recentErr } = await askLight(cols => supabase.from('notes').select(cols.replace(', parent_id', ''))
+      .eq('user_id', session.lineUserId).eq('archived', false)
+      .order('pinned', { ascending: false }).order('updated_at', { ascending: false }).limit(recent));
     if (recentErr) return NextResponse.json({ error: 'db_error' }, { status: 500 });
-    return NextResponse.json({ notes: await attachCreators(supabase, 'notes', rows, session), partial: true });
+    return NextResponse.json({ notes: await attachCreators(supabase, 'notes', lightRows(rows), session), partial: true });
   }
 
-  const list = cols => allRows(() => supabase.from('notes').select(cols)
+  const { data, error } = await askLight(cols => allRows(() => supabase.from('notes').select(cols)
     .eq('user_id', session.lineUserId).eq('archived', showArchived)
-    .order('pinned', { ascending: false }).order('sort_order', { ascending: true, nullsFirst: false }).order('updated_at', { ascending: false }).order('id'));
-  let { data, error } = await list(`${LIST_COLS}, parent_id`);
-  if (error && isMissingParentColumn(error)) ({ data, error } = await list(LIST_COLS));        // note_tree.sql not run yet: every note is top level
+    .order('pinned', { ascending: false }).order('sort_order', { ascending: true, nullsFirst: false }).order('updated_at', { ascending: false }).order('id')));
 
   if (error) return NextResponse.json({ error: 'db_error' }, { status: 500 });
-  return NextResponse.json({ notes: await attachCreators(supabase, 'notes', data, session), stamp: notesStamp(data) });
+  const light = lightRows(data);
+  return NextResponse.json({ notes: await attachCreators(supabase, 'notes', light, session), stamp: notesStamp(light) });
 }
 
 export async function POST(request) {

@@ -5,7 +5,7 @@
 // but title/content edits wait until you click "เสร็จสิ้น" or click
 // away before hitting the network (local state only until then).
 
-import { useState, useEffect, useRef, useCallback, useMemo, Suspense } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, createContext, useContext, Suspense } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { DashNav, NOTE_CATEGORIES } from './_components';
 import { BY_EDITED, BY_OLDEST, BY_TITLE, SortMenu, useSortPref, thCompare } from './_sort';
@@ -19,6 +19,7 @@ import { createZip } from '../../lib/zip';
 import { apiGet, ErrorState, Fab, ListSkeleton, useToast, withoutPending } from './_ui';
 import { AddedBy, useSpace } from './_space';
 import { consumeDeepLinkId } from '../../lib/deepLink';
+import { mergeKeepFull } from '../../lib/noteLight';
 import { indexNotes, parentOf, pathOf, descendantIds, noteLabel } from '../../lib/noteTree';
 import { Crumbs, TreePanel, MoveSheet, DeleteWithKidsSheet } from './_noteTree';
 
@@ -164,8 +165,14 @@ function Composer({ onCreate, onUpdate, onDiscard, onEditingChange, categories, 
 // used for creating a new note — big title input, auto-grow textarea,
 // category select, full toolbar — instead of editing cramped inside
 // the small row. Saves on "เสร็จสิ้น" or clicking away. ---
+// The list holds only a PREVIEW of each note's text (note.partial === true). Anything that needs the whole text — opening the editor,
+// export, copying — calls ensureFull first. Provided by NotesPageInner.
+const FullCtx = createContext(null);
+
 function NoteCard({ note, onUpdate, onDelete, onConvert, onEditingChange, onHandlePointerDown, isDragging, autoEditId, categories, selection, tree, isHead }) {
   const [editing, setEditing] = useState(false);
+  const ensureFull = useContext(FullCtx);
+  const [opening, setOpening] = useState(false);        // fetching the whole text of a note that the list only has a preview of
   const [converting, setConverting] = useState(null);   // null | 'choose' | 'task' | 'event'
   const press = useRef(null);
   const longFired = useRef(false);
@@ -179,9 +186,18 @@ function NoteCard({ note, onUpdate, onDelete, onConvert, onEditingChange, onHand
   // Coming from a LIFF link (bot card's "✏️ แก้ไข" button) with
   // ?id=... — jump straight into editing this one note, scrolled into
   // view, instead of making someone find it in the list first.
+  // The editor never opens on a preview: the whole text is fetched first, so what is typed is never saved over a truncated copy.
+  async function openEditor() {
+    if (!note.partial) { setEditing(true); return; }
+    if (opening) return;
+    setOpening(true);
+    const ok = ensureFull ? await ensureFull(note.id) : false;
+    setOpening(false);
+    if (ok) setEditing(true);
+  }
   useEffect(() => {
     if (autoEditId && String(note.id) === String(autoEditId)) {
-      setEditing(true);
+      openEditor();
       ref.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       consumeDeepLinkId();                                   // used once: reloading / coming back never re-opens it
     }
@@ -198,12 +214,15 @@ function NoteCard({ note, onUpdate, onDelete, onConvert, onEditingChange, onHand
   const latest = useRef({});
   latest.current = { title, content, category, images };
   useEffect(() => {
-    if (editing) sent.current = { title: note.title, content: note.content, category: note.category || 'general', images: JSON.stringify(note.images || []) };
+    if (editing && !note.partial) {
+      sent.current = { title: note.title, content: note.content, category: note.category || 'general', images: JSON.stringify(note.images || []) };
+      setContent(note.content);                               // (the whole text, never the list's preview)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editing]);
+  }, [editing, note.partial]);
 
   function persist() {
-    if (!sent.current || uploadingRef.current) return false;   // wait for the in-flight photo upload
+    if (!sent.current || uploadingRef.current || note.partial) return false;   // wait for the in-flight photo upload; never save while all we have is a preview
     const cur = latest.current;
     const imagesJson = JSON.stringify(cur.images);
     const patch = {};
@@ -268,10 +287,10 @@ function NoteCard({ note, onUpdate, onDelete, onConvert, onEditingChange, onHand
   useEffect(() => rowCancel, []);
   function rowClick() {
     if (longFired.current) { longFired.current = false; return; }
-    if (selection?.active) selection.toggle(note); else setEditing(true);
+    if (selection?.active) selection.toggle(note); else openEditor();
   }
 
-  if (editing) {
+  if (editing && !note.partial) {
     return (
       <EditorOverlay>
         <div className="note-editor-modal note-composer" ref={ref} data-note-id={note.id} style={{ '--tint': colorBg(note.color) }}>
@@ -313,7 +332,7 @@ function NoteCard({ note, onUpdate, onDelete, onConvert, onEditingChange, onHand
       onPointerDown={rowDown} onPointerMove={rowMove} onPointerUp={rowCancel} onPointerCancel={rowCancel} onPointerLeave={rowCancel}
       onContextMenu={e => { if (selection) e.preventDefault(); }}
       onClick={rowClick} role="button" tabIndex={0} aria-pressed={selection?.active ? !!selection.ids.has(note.id) : undefined}
-      onKeyDown={e => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); rowClick(); } }} style={{ opacity: isDragging ? 0.4 : 1 }}>
+      onKeyDown={e => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); rowClick(); } }} style={{ opacity: isDragging ? 0.4 : opening ? 0.65 : 1 }} aria-busy={opening || undefined}>
       {selection?.active
         ? <span className="note-drag-handle is-check" aria-hidden><span className={`note-check${selection.ids.has(note.id) ? ' on' : ''}`}>{selection.ids.has(note.id) ? '✓' : ''}</span></span>   /* same box as the drag handle, so the row does not change size */
         : onHandlePointerDown ? <span className="note-drag-handle" title="ลากเพื่อสลับตำแหน่ง"
@@ -458,6 +477,7 @@ function NotesPageInner() {
   const [conflict, setConflict] = useState(null);      // a group note somebody else saved while this person was editing: { id, patch, by, current }
   notesRef.current = notes;
   const [search, setSearch] = useState('');
+  const [hits, setHits] = useState({ q: '', ids: new Set() });          // ids of the notes whose WHOLE text matches `search` (asked from the database)
   const [showArchived, setShowArchived] = useState(false);
   const [viewMode, setViewMode] = useState('all'); // 'all' | 'grouped'
   const lastStamp = useRef(new Map());                 // id → updated_at as last shown, so a note being edited keeps its place until it is closed
@@ -504,7 +524,8 @@ function NotesPageInner() {
       const data = await apiGet(`/api/notes?archived=${archived}`);
       setError(false);
       stampRef.current = data.stamp ?? null;
-      setNotes(withoutPending(data.notes));
+      const next = withoutPending(data.notes);
+      setNotes(prev => mergeKeepFull(prev, next, editingIds.current));       // a refresh brings previews again: keep the full text already fetched
     } catch (e) {
       // A failed background refresh must not wipe notes already on screen.
       if (e.message !== 'unauthorized') setNotes(prev => { if (prev === null) setError(true); return prev; });
@@ -512,6 +533,18 @@ function NotesPageInner() {
   }, [showArchived]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const t = search.trim();
+    if (t.length < 2) { setHits(h => (h.q ? { q: '', ids: new Set() } : h)); return undefined; }
+    let live = true;
+    const timer = setTimeout(async () => {
+      try {
+        const d = await apiGet(`/api/notes?q=${encodeURIComponent(t)}&archived=${showArchived}&limit=50`);
+        if (live) setHits({ q: t, ids: new Set((d.notes || []).map(n => n.id)) });
+      } catch { /* the page still matches what it has */ }
+    }, 350);
+    return () => { live = false; clearTimeout(timer); };
+  }, [search, showArchived]);
   // "＋ หน้าย่อย": once the page of that note is open, the composer opens on it
   useEffect(() => {
     if (addIn && notes !== null && curId === addIn) { setAddIn(null); setOpenSignal(n => n + 1); }
@@ -580,6 +613,40 @@ function NotesPageInner() {
     if (isEditing) editingIds.current.add(id); else editingIds.current.delete(id);
   }, []);
 
+  // The list only has a PREVIEW of each note (partial: true). This fetches the whole text of those notes (→ Map id → note, or null if the
+  // request failed) and puts it into the list, so the editor, export and copy never work from a truncated text.
+  async function fetchFull(ids) {
+    const need = [...new Set(ids)].filter(id => (notesRef.current || []).find(n => n.id === id)?.partial);
+    const got = new Map();
+    try {
+      for (let i = 0; i < need.length; i += 30) {
+        const d = await apiGet(`/api/notes?ids=${need.slice(i, i + 30).map(encodeURIComponent).join(',')}`);
+        for (const n of d.notes || []) got.set(n.id, n);
+      }
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast.show('❌ เปิดโน้ตไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง', { tone: 'error' });
+      return null;
+    }
+    if (got.size) setNotes(prev => prev?.map(n => (got.has(n.id) && n.partial ? { ...n, content: got.get(n.id).content, partial: false } : n)));
+    return got;
+  }
+  // → true when this note's whole text is now in the list (already was, or fetched)
+  async function ensureFull(id) {
+    const n = (notesRef.current || []).find(x => x.id === id);
+    if (!n) return false;
+    if (!n.partial) return true;
+    const got = await fetchFull([id]);
+    if (!got?.has(id)) { if (got) toast.show('โน้ตนี้ไม่อยู่แล้ว (ถูกลบหรือย้ายไป)', { tone: 'error' }); return false; }
+    return true;
+  }
+  // → the same notes with their whole text (export): null if it could not be fetched
+  async function withFull(list) {
+    if (!list.some(n => n.partial)) return list;
+    const got = await fetchFull(list.filter(n => n.partial).map(n => n.id));
+    if (!got) return null;
+    return list.map(n => (got.has(n.id) ? { ...n, content: got.get(n.id).content, partial: false } : n));
+  }
+
   // → the created note (so the composer can keep updating THAT note instead of making another), or null.
   // quiet: an automatic save in the background does not pop up errors on every pause in typing.
   async function createNote({ title, content, category, images, pinned, color }, { quiet = false } = {}) {
@@ -614,7 +681,7 @@ function NotesPageInner() {
   // marked "unsent" so the next save (✓, click-away, the connection coming back) sends it again instead of losing it.
   const offlineToastAt = useRef(0);
   async function updateNote(id, patch, force = false) {
-    setNotes(prev => prev?.map(n => n.id === id ? { ...n, ...patch } : n));
+    setNotes(prev => prev?.map(n => n.id === id ? { ...n, ...patch, ...('content' in patch ? { partial: false } : null) } : n));
     // in a group the editor says which version it opened, so a save over somebody else's newer one is caught (409) instead of overwriting it
     const base = space === 'group' && !force ? (notesRef.current || []).find(n => n.id === id)?.updated_at : null;
     const body = JSON.stringify(base ? { ...patch, base_updated_at: base } : force ? { ...patch, force: true } : patch);
@@ -644,7 +711,12 @@ function NotesPageInner() {
     const c = conflict; setConflict(null); if (!c) return;
     if (choice === 'mine') { await updateNote(c.id, c.patch, true); toast.show('บันทึกทับแล้ว'); return; }
     if (choice === 'copy') {
-      const mine = (notesRef.current || []).find(n => n.id === c.id);
+      let mine = (notesRef.current || []).find(n => n.id === c.id);
+      if (mine?.partial && c.patch.content === undefined) {          // only a preview on screen: get the whole text before copying it
+        const got = await fetchFull([mine.id]);
+        if (!got?.has(mine.id)) { toast.show('❌ คัดลอกไม่สำเร็จ ลองอีกครั้งครับ', { tone: 'error' }); return; }
+        mine = { ...mine, content: got.get(mine.id).content };
+      }
       await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: `${c.patch.title ?? mine?.title ?? ''} (ของฉัน)`.trim(), content: c.patch.content ?? mine?.content ?? '', category: mine?.category }) }).catch(() => {});
     }
     window.location.reload();                          // theirs: the page shows the saved version (and, for "copy", my version as a new note)
@@ -732,8 +804,9 @@ function NotesPageInner() {
     a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
   }
-  function downloadMd(mode) {
-    const list = chosenNotes(); if (!list.length) return;
+  async function downloadMd(mode) {
+    const picked = chosenNotes(); if (!picked.length) return;
+    const list = await withFull(picked); if (!list) return;
     const enc = new TextEncoder();
     if (list.length === 1) {
       const f = notesToMarkdownFiles(list)[0];
@@ -749,9 +822,10 @@ function NotesPageInner() {
   }
   // the PDF is drawn here in the browser (pictures placed between rows come out between the rows)
   async function downloadPdf(mode) {
-    const list = chosenNotes(); if (!list.length || pdfBusy) return;
+    const picked = chosenNotes(); if (!picked.length || pdfBusy) return;
     setDlOpen(false); setPdfBusy(true); toast.show('⏳ กำลังสร้าง PDF…');
     try {
+      const list = await withFull(picked); if (!list) throw new Error('fetch');
       const imageUrl = id => `/api/notes/images/${encodeURIComponent(id)}`;
       if (list.length > 1 && mode === 'zip') {
         const files = [], names = new Map();
@@ -813,8 +887,10 @@ function NotesPageInner() {
   // the page being looked at shows its own sub-notes; searching looks through ALL notes (each result shows where it lives)
   const searching = !!search.trim();
   const level = (notes || []).filter(n => parentOf(n, byId) === (cur ? cur.id : null));
+  // the list holds only previews of long notes, so the database searches the whole text (`hits`) and the page also matches what it has at once
+  const hitIds = hits.q === search.trim() ? hits.ids : null;
   const filtered = (searching ? (notes || []) : level).filter(n =>
-    !searching || `${n.title} ${n.content}`.toLowerCase().includes(search.toLowerCase())
+    !searching || `${n.title} ${n.content}`.toLowerCase().includes(search.toLowerCase()) || !!hitIds?.has(n.id)
   );
   const treeApi = {
     count: id => (kids.get(id) || []).length, open: goTo, showPath: searching,
@@ -834,6 +910,7 @@ function NotesPageInner() {
   }
 
   return (
+    <FullCtx.Provider value={ensureFull}>
     <main className="page page-wide">
       <DashNav />
       <h1 className="page-title">📝 โน้ตของฉัน</h1>
@@ -933,5 +1010,6 @@ function NotesPageInner() {
       )}
       {!showArchived && <Fab onClick={() => setOpenSignal(n => n + 1)} label="จดโน้ตใหม่" />}
     </main>
+    </FullCtx.Provider>
   );
 }

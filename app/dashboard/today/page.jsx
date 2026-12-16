@@ -74,10 +74,11 @@ export default function TodayPage() {
   const loadFull = useCallback(async () => {
     setSearching(true);
     try {
-      const [notes, cal, exp, files] = await Promise.all([
-        apiGet('/api/notes?archived=false'), apiGet('/api/calendar?past=false'), apiGet('/api/expenses'), apiGet('/api/files'),
+      // (notes are searched in the database — see noteHits — so the whole list of notes is never downloaded here)
+      const [cal, exp, files] = await Promise.all([
+        apiGet('/api/calendar?past=false'), apiGet('/api/expenses'), apiGet('/api/files'),
       ]);
-      setData(d => d && ({ ...d, notes: notes.notes, events: cal.events, expenses: exp.expenses, files: files.files }));
+      setData(d => d && ({ ...d, events: cal.events, expenses: exp.expenses, files: files.files }));
       setFull(true);
     } catch (e) { if (e.message !== 'unauthorized') toast.show('❌ ค้นหาไม่สำเร็จ ลองอีกครั้ง', { tone: 'error' }); }
     setSearching(false);
@@ -85,6 +86,17 @@ export default function TodayPage() {
   useEffect(() => { load(); }, [load]);
   useRefreshOnReturn(load);
   useEffect(() => { if (q.trim() && data && !full && !searching) loadFull(); }, [q, data, full, searching, loadFull]);
+  // notes: the database looks through their whole text and sends back the matches (light rows)
+  const [noteHits, setNoteHits] = useState({ q: '', notes: [] });
+  useEffect(() => {
+    const t = q.trim();
+    if (t.length < 2) { setNoteHits(h => (h.q ? { q: '', notes: [] } : h)); return undefined; }
+    let live = true;
+    const timer = setTimeout(async () => {
+      try { const d = await apiGet(`/api/notes?q=${encodeURIComponent(t)}&limit=6`); if (live) setNoteHits({ q: t, notes: d.notes || [] }); } catch { /* shown as "not found" */ }
+    }, 300);
+    return () => { live = false; clearTimeout(timer); };
+  }, [q]);
 
   async function toggleTask(t) {
     setData(d => ({ ...d, tasks: d.tasks.map(x => x.id === t.id ? { ...x, is_done: !x.is_done, ...(!x.is_done ? { details: completeAllChecks(x.details) ?? x.details } : null) } : x) }));   // finishing a task ticks its open sub-checkboxes (the server does too)
@@ -100,7 +112,7 @@ export default function TodayPage() {
   if (data && query) {
     const has = (...f) => f.some(x => String(x || '').toLowerCase().includes(query));
     results = {
-      notes: data.notes.filter(n => has(n.title, n.content)).slice(0, 6),
+      notes: (noteHits.q === q.trim() ? noteHits.notes : data.notes.filter(n => has(n.title, n.content))).slice(0, 6),
       tasks: data.tasks.filter(t => has(t.task_name) || has(t.details || '')).slice(0, 6),
       events: data.events.filter(e => has(e.title, e.location, e.description)).slice(0, 6),
       expenses: data.expenses.filter(e => has(e.memo, e.category)).slice(0, 6),
@@ -150,7 +162,7 @@ export default function TodayPage() {
 
       {results && (
         resultCount === 0
-          ? <div className="glass-card"><p className="muted" style={{ margin: 0 }}>{full ? `ไม่พบ “${q.trim()}” ครับ` : 'กำลังค้นหา…'}</p></div>
+          ? <div className="glass-card"><p className="muted" style={{ margin: 0 }}>{full && (q.trim().length < 2 || noteHits.q === q.trim()) ? `ไม่พบ “${q.trim()}” ครับ` : 'กำลังค้นหา…'}</p></div>
           : (
             <div className="list-stack">
               {results.notes.length > 0 && <Card title="📝 โน้ต">{results.notes.map(n => <Link key={n.id} href={`/dashboard?id=${n.id}`} className="result-row"><b>{n.title || '(ไม่มีหัวข้อ)'}</b><span className="muted">{(n.content || '').slice(0, 60)}</span></Link>)}</Card>}
