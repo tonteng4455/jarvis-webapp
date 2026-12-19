@@ -44,6 +44,19 @@ const WEEKDAYS = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'];
 const pad = n => String(n).padStart(2, '0');
 const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const timeLabel = iso => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+// when the appointment ends LATER THE SAME DAY: "11:30" (an all-day / multi-day / no-end appointment shows only its start)
+const endTail = e => {
+  if (!e.end_time || e.all_day) return '';
+  const a = new Date(e.start_time), b = new Date(e.end_time);
+  return b > a && ymd(a) === ymd(b) ? timeLabel(e.end_time) : '';
+};
+const timeRange = e => { const t = endTail(e); return t ? `${timeLabel(e.start_time)}–${t}` : timeLabel(e.start_time); };      // "10:00–11:30"
+const whenFull = e => { const t = endTail(e); return t ? `${formatDate(e.start_time)}–${t}` : formatDate(e.start_time); };         // "16 ธ.ค. 2569 10:00–11:30"
+const addMinutes = (hhmm, min) => {                              // "10:00" + 90 → "11:30"; '' when it passes midnight
+  const m = /^(\d{2}):(\d{2})$/.exec(hhmm || ''); if (!m) return '';
+  const t = (+m[1]) * 60 + (+m[2]) + min;
+  return t > 0 && t < 24 * 60 ? `${pad(Math.floor(t / 60))}:${pad(t % 60)}` : '';
+};
 
 function reminderLabel(minutes) {
   if (minutes === null || minutes === undefined) return null;
@@ -130,10 +143,17 @@ function WorkCalendarTip({ onRecheck, onHide, checking }) {
 }
 
 function EventEditor({ event, cals, onSave, onCancel, onConvert, onExtend }) {
+  const toast = useToast();
   const initial = splitDateTime(event.start_time);
   const [title, setTitle] = useState(event.title || '');
   const [date, setDate] = useState(initial.date);
   const [time, setTime] = useState(initial.time);
+  // end time: shown as start + the appointment's length until the person touches it; only a touched value is sent (the server keeps the length otherwise)
+  const [endTouched, setEndTouched] = useState(false);
+  const [endTime, setEndTime] = useState(() => (endTail(event) || ''));
+  const lengthMin = (() => { const a = Date.parse(event.start_time), b = Date.parse(event.end_time); return b > a ? Math.round((b - a) / 60000) : 60; })();
+  const multiDay = !!event.end_time && !event.all_day && Date.parse(event.end_time) > Date.parse(event.start_time) && !endTail(event);   // ends on another day: this form cannot edit that
+  const endShown = endTouched ? endTime : addMinutes(time, lengthMin);
   const [reminder, setReminder] = useState(event.reminder_minutes === null || event.reminder_minutes === undefined ? '' : String(event.reminder_minutes));
   const [location, setLocation] = useState(event.location || '');
   const [description, setDescription] = useState(event.description || '');
@@ -145,17 +165,22 @@ function EventEditor({ event, cals, onSave, onCancel, onConvert, onExtend }) {
   const [calendar, setCalendar] = useState(originalCal);
 
   // what is typed here survives a pause, an app switch, or the phone discarding the tab (see useDraft)
-  const draft = useDraft(isNew ? 'event:new' : `event:${event.id}`, { title, date, time, reminder, location, description, calendar, repeat },
-    d => { if (d.repeat) setRepeat({ ...EMPTY_REPEAT, ...d.repeat }); setTitle(d.title ?? ''); setDate(d.date ?? ''); setTime(d.time ?? ''); setReminder(d.reminder ?? ''); setLocation(d.location ?? ''); setDescription(d.description ?? ''); if (d.calendar) setCalendar(d.calendar); });
+  const draft = useDraft(isNew ? 'event:new' : `event:${event.id}`, { title, date, time, endTime, endTouched, reminder, location, description, calendar, repeat },
+    d => { if (d.repeat) setRepeat({ ...EMPTY_REPEAT, ...d.repeat }); setTitle(d.title ?? ''); setDate(d.date ?? ''); setTime(d.time ?? ''); if (d.endTouched) { setEndTouched(true); setEndTime(d.endTime ?? ''); } setReminder(d.reminder ?? ''); setLocation(d.location ?? ''); setDescription(d.description ?? ''); if (d.calendar) setCalendar(d.calendar); });
 
   const repeatBad = isNew && !!repeat.freq && !!repeatSummary(repeat, date)?.error;
   async function save() {
     if (!title.trim() || saving || repeatBad) return;
     setSaving(true);
     const start_time = date && time ? new Date(`${date}T${time}:00`).toISOString() : event.start_time;
+    let end_time;
+    if (endTouched && endTime && date) {
+      end_time = new Date(`${date}T${endTime}:00`).toISOString();
+      if (!(Date.parse(end_time) > Date.parse(start_time))) { toast.show('🙏 เวลาจบต้องหลังเวลาเริ่ม', { tone: 'error' }); setSaving(false); return; }
+    }
     let ok = false;
     try { ok = await onSave(event.id, {
-      title: title.trim(), start_time, location: location || null, description: description || null,
+      title: title.trim(), start_time, ...(end_time ? { end_time } : {}), location: location || null, description: description || null,
       reminder_minutes: reminder === '' ? null : parseInt(reminder, 10),
       ...(multi(cals) && calendar && (isNew || calendar !== originalCal) ? { calendar_id: calendar } : {}),   // new: where it goes · existing: only when moved
       ...(isNew && repeat.freq ? { repeat: repeatPayload(repeat) } : {}),
@@ -175,9 +200,15 @@ function EventEditor({ event, cals, onSave, onCancel, onConvert, onExtend }) {
           <label className="muted" style={{ display: 'block', marginBottom: '0.25rem' }}>วันที่</label>
           <input type="date" className="glass-input" value={date} onChange={e => setDate(e.target.value)} />
         </div>
-        <div style={{ flex: 1, minWidth: 120 }}>
-          <label className="muted" style={{ display: 'block', marginBottom: '0.25rem' }}>เวลา</label>
+        <div style={{ flex: 1, minWidth: 110 }}>
+          <label className="muted" style={{ display: 'block', marginBottom: '0.25rem' }}>เวลาเริ่ม</label>
           <input type="time" className="glass-input" value={time} onChange={e => setTime(e.target.value)} />
+        </div>
+        <div style={{ flex: 1, minWidth: 110 }}>
+          <label className="muted" style={{ display: 'block', marginBottom: '0.25rem' }}>เวลาจบ</label>
+          {multiDay
+            ? <div className="muted" style={{ paddingTop: '0.55rem' }} title="นัดนี้ข้ามวัน">ข้ามวัน ({formatDate(event.end_time)})</div>
+            : <input type="time" className="glass-input" data-act="end-time" value={endShown} onChange={e => { setEndTouched(true); setEndTime(e.target.value); }} />}
         </div>
       </div>
       {isNew && <RepeatPicker value={repeat} onChange={setRepeat} date={date} />}
@@ -227,7 +258,7 @@ function EventCard({ e, cals, onEdit, onCancel, onConvert, showDate }) {
     return (
       <div className="glass-card" style={{ borderLeft: `3px solid ${evCal(cals, e)?.color || 'var(--border-strong)'}` }}>
         <div style={{ fontWeight: 'bold', fontSize: '0.95rem' }}>{e.title}</div>
-        <div style={{ fontSize: '0.8rem', marginTop: '0.2rem' }}>{e.all_day ? `${showDate ? formatDate(e.start_time) + ' · ' : ''}ทั้งวัน` : (showDate ? formatDate(e.start_time) : `🕐 ${timeLabel(e.start_time)}`)}</div>
+        <div style={{ fontSize: '0.8rem', marginTop: '0.2rem' }}>{e.all_day ? `${showDate ? formatDate(e.start_time) + ' · ' : ''}ทั้งวัน` : (showDate ? whenFull(e) : `🕐 ${timeRange(e)}`)}</div>
         {e.location && <div className="muted">📍 {e.location}</div>}
         <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
           <CalTag cal={evCal(cals, e)} />
@@ -251,7 +282,7 @@ function EventCard({ e, cals, onEdit, onCancel, onConvert, showDate }) {
         ]} />
       )}
       <div style={{ fontSize: '0.8rem', color: 'var(--text-primary)', marginTop: '0.2rem' }}>
-        {showDate ? formatDate(e.start_time) : `🕐 ${timeLabel(e.start_time)}`}
+        {showDate ? whenFull(e) : `🕐 ${timeRange(e)}`}
       </div>
       {e.is_series && <div className="muted">🔁 {e.series_text}</div>}
       {e.location && <div className="muted">📍 {e.location}</div>}

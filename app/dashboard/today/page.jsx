@@ -24,9 +24,11 @@ function greeting() {
   return h < 5 ? 'ดึกแล้วนะครับ' : h < 12 ? 'สวัสดีตอนเช้า' : h < 17 ? 'สวัสดีตอนบ่าย' : h < 21 ? 'สวัสดีตอนเย็น' : 'สวัสดีตอนค่ำ';
 }
 
-function whenLabel(iso) {
+function whenLabel(iso, endIso) {
   const d = new Date(iso), t = new Date(), tm = new Date(t); tm.setDate(t.getDate() + 1);
-  const time = d.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+  let time = d.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+  const e = endIso ? new Date(endIso) : null;                                     // "10:00–11:30" when it ends later the same day
+  if (e && e > d && sameDay(e, d)) time += `–${e.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })}`;
   if (sameDay(d, t)) return `วันนี้ ${time}`;
   if (sameDay(d, tm)) return `พรุ่งนี้ ${time}`;
   return `${d.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short' })} ${time}`;
@@ -167,7 +169,7 @@ export default function TodayPage() {
             <div className="list-stack">
               {results.notes.length > 0 && <Card title="📝 โน้ต">{results.notes.map(n => <Link key={n.id} href={`/dashboard?id=${n.id}`} className="result-row"><b>{n.title || '(ไม่มีหัวข้อ)'}</b><span className="muted">{(n.content || '').slice(0, 60)}</span></Link>)}</Card>}
               {results.tasks.length > 0 && <Card title="✅ งาน">{results.tasks.map(t => <Link key={t.id} href={`/dashboard/tasks?id=${t.id}`} className="result-row"><b>{t.task_name}</b></Link>)}</Card>}
-              {results.events.length > 0 && <Card title="📅 นัดหมาย">{results.events.map(e => <Link key={e.key || e.id} href={`/dashboard/calendar?id=${e.id}`} className="result-row"><b>{e.is_series ? '🔁 ' : ''}{e.title}</b><span className="muted">{whenLabel(e.start_time)}</span></Link>)}</Card>}
+              {results.events.length > 0 && <Card title="📅 นัดหมาย">{results.events.map(e => <Link key={e.key || e.id} href={`/dashboard/calendar?id=${e.id}`} className="result-row"><b>{e.is_series ? '🔁 ' : ''}{e.title}</b><span className="muted">{whenLabel(e.start_time, e.end_time)}</span></Link>)}</Card>}
               {results.expenses.length > 0 && <Card title="💰 รายรับ-รายจ่าย">{results.expenses.map(e => <Link key={e.id} href={`/dashboard/expenses?id=${e.id}`} className="result-row"><b>{e.memo || e.category}</b><span className="muted">{e.type === 'income' ? '+' : '-'}{money(e.amount)} บาท</span></Link>)}</Card>}
               {results.files.length > 0 && <Card title="📁 ไฟล์">{results.files.map(f => <Link key={f.id} href="/dashboard/files" className="result-row"><b>{f.file_name}</b></Link>)}</Card>}
             </div>
@@ -180,7 +182,7 @@ export default function TodayPage() {
             {data.events.length === 0 && <p className="muted" style={{ margin: 0 }}>ไม่มีนัดหมายที่กำลังจะถึง</p>}
             {data.events.slice(0, 3).map(e => (
               <Link key={e.key || e.id} href={`/dashboard/calendar?id=${e.id}`} className="result-row">
-                <b>{e.is_series ? '🔁 ' : ''}{e.title}</b><span className="muted">{whenLabel(e.start_time)}{e.location ? ` · 📍 ${e.location}` : ''}</span>
+                <b>{e.is_series ? '🔁 ' : ''}{e.title}</b><span className="muted">{whenLabel(e.start_time, e.end_time)}{e.location ? ` · 📍 ${e.location}` : ''}</span>
               </Link>
             ))}
           </Card>
