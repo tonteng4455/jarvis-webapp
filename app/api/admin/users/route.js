@@ -20,7 +20,7 @@ export async function GET(request) {
   const supabase = supabaseAdmin();
   let query = supabase
     .from('users')
-    .select('line_user_id, display_name, picture_url, phone_number, is_premium, premium_until, storage_quota_bytes, used_storage_bytes, created_at')
+    .select('line_user_id, display_name, picture_url, phone_number, is_premium, premium_until, created_at')
     .order('created_at', { ascending: false })
     .limit(100);
 

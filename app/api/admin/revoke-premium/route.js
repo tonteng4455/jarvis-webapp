@@ -13,7 +13,7 @@ export async function POST(request) {
   const supabase = supabaseAdmin();
   const { data, error } = await supabase
     .from('users')
-    .update({ is_premium: false, premium_until: null, storage_quota_bytes: 1073741824, updated_at: new Date().toISOString() })
+    .update({ is_premium: false, premium_until: null, updated_at: new Date().toISOString() })
     .eq('line_user_id', lineUserId)
     .select()
     .single();

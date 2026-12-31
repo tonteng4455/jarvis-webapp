@@ -45,7 +45,7 @@ export default function SharePage() {
     setBusy(true);
     const r = await post('/api/notes', { title: first.slice(0, 80), content: body, category: 'general' });
     setBusy(false);
-    if (!r.ok) { toast.show(r.data?.error === 'quota_reached' ? '❌ โน้ตครบจำนวนที่สร้างได้แล้ว' : '❌ บันทึกโน้ตไม่สำเร็จ', { tone: 'error' }); return; }
+    if (!r.ok) { toast.show('❌ บันทึกโน้ตไม่สำเร็จ', { tone: 'error' }); return; }
     clearShare(); setDone({ href: '/dashboard', label: '📝 บันทึกเป็นโน้ตแล้ว' });
   }
   async function saveTask(payload) {

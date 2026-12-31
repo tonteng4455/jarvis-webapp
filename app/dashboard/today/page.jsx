@@ -12,7 +12,6 @@ import SetupChecklist from '../_setup';
 import { useSpace } from '../_space';
 import { readShare } from '../../../lib/sharePending';
 import { sortTasks } from '../../../lib/taskDue';
-import { completeAllChecks } from '../../../lib/taskChecks';
 import { TaskProgress, useProgressStyle } from '../_taskProgress';
 
 const LINE_OA_URL = process.env.NEXT_PUBLIC_LINE_OA_URL || '';
@@ -66,21 +65,19 @@ export default function TodayPage() {
     try {
       const d0 = new Date(); d0.setHours(0, 0, 0, 0);
       const [notes, tasks, cal, exp, meRes] = await Promise.all([
-        apiGet('/api/notes?recent=3'), apiGet('/api/tasks?archived=false'), apiGet('/api/calendar?past=false&limit=10'),
+        apiGet('/api/notes?recent=3'), apiGet('/api/tasks?open=12'), apiGet('/api/calendar?past=false&limit=10'),
         apiGet(`/api/expenses?from=${encodeURIComponent(d0.toISOString())}`), apiGet('/api/me').catch(() => null),
       ]);
       setMe(meRes);
-      setData({ notes: notes.notes, tasks: tasks.tasks, events: cal.events, expenses: exp.expenses, files: [] });
+      setData({ notes: notes.notes, tasks: tasks.tasks, open: tasks.open ?? tasks.tasks.length, events: cal.events, expenses: exp.expenses, files: [] });
     } catch (e) { if (e.message !== 'unauthorized') setError(true); }
   }, []);
   const loadFull = useCallback(async () => {
     setSearching(true);
     try {
-      // (notes are searched in the database — see noteHits — so the whole list of notes is never downloaded here)
-      const [cal, exp, files] = await Promise.all([
-        apiGet('/api/calendar?past=false'), apiGet('/api/expenses'), apiGet('/api/files'),
-      ]);
-      setData(d => d && ({ ...d, events: cal.events, expenses: exp.expenses, files: files.files }));
+      // (notes, tasks and money are searched in the database — see hits — so those lists are never downloaded here)
+      const [cal, files] = await Promise.all([apiGet('/api/calendar?past=false'), apiGet('/api/files')]);
+      setData(d => d && ({ ...d, events: cal.events, files: files.files }));
       setFull(true);
     } catch (e) { if (e.message !== 'unauthorized') toast.show('❌ ค้นหาไม่สำเร็จ ลองอีกครั้ง', { tone: 'error' }); }
     setSearching(false);
@@ -88,22 +85,25 @@ export default function TodayPage() {
   useEffect(() => { load(); }, [load]);
   useRefreshOnReturn(load);
   useEffect(() => { if (q.trim() && data && !full && !searching) loadFull(); }, [q, data, full, searching, loadFull]);
-  // notes: the database looks through their whole text and sends back the matches (light rows)
-  const [noteHits, setNoteHits] = useState({ q: '', notes: [] });
+  // notes, tasks, money: the database looks through their whole text and sends back the matches (light rows)
+  const [hits, setHits] = useState({ q: '' });
   useEffect(() => {
     const t = q.trim();
-    if (t.length < 2) { setNoteHits(h => (h.q ? { q: '', notes: [] } : h)); return undefined; }
+    if (t.length < 2) { setHits(h => (h.q ? { q: '' } : h)); return undefined; }
     let live = true;
     const timer = setTimeout(async () => {
-      try { const d = await apiGet(`/api/notes?q=${encodeURIComponent(t)}&limit=6`); if (live) setNoteHits({ q: t, notes: d.notes || [] }); } catch { /* shown as "not found" */ }
+      const ask = (path, field) => apiGet(`${path}?q=${encodeURIComponent(t)}&limit=6`).then(d => d[field] || []).catch(() => []);      // (a failure is shown as "not found")
+      const [notes, tasks, expenses] = await Promise.all([ask('/api/notes', 'notes'), ask('/api/tasks', 'tasks'), ask('/api/expenses', 'expenses')]);
+      if (live) setHits({ q: t, notes, tasks, expenses });
     }, 300);
     return () => { live = false; clearTimeout(timer); };
   }, [q]);
 
   async function toggleTask(t) {
-    setData(d => ({ ...d, tasks: d.tasks.map(x => x.id === t.id ? { ...x, is_done: !x.is_done, ...(!x.is_done ? { details: completeAllChecks(x.details) ?? x.details } : null) } : x) }));   // finishing a task ticks its open sub-checkboxes (the server does too)
-    const res = await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ is_done: !t.is_done }) });
+    setData(d => ({ ...d, open: d.open - 1, tasks: d.tasks.map(x => x.id === t.id ? { ...x, is_done: true } : x) }));      // (only open tasks are shown here; the server also ticks its open sub-checkboxes)
+    const res = await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ is_done: true }) }).catch(() => ({ ok: false }));
     if (!res.ok) { toast.show('❌ บันทึกไม่สำเร็จ', { tone: 'error' }); load(); }
+    else if (openTasks.length <= 5 && data.open > openTasks.length) load();      // more are waiting than were fetched
   }
 
   const name = me?.displayName ? `, ${me.displayName}` : '';
@@ -114,10 +114,10 @@ export default function TodayPage() {
   if (data && query) {
     const has = (...f) => f.some(x => String(x || '').toLowerCase().includes(query));
     results = {
-      notes: (noteHits.q === q.trim() ? noteHits.notes : data.notes.filter(n => has(n.title, n.content))).slice(0, 6),
-      tasks: data.tasks.filter(t => has(t.task_name) || has(t.details || '')).slice(0, 6),
+      notes: (hits.q === q.trim() ? hits.notes : data.notes.filter(n => has(n.title, n.content))).slice(0, 6),
+      tasks: (hits.q === q.trim() ? hits.tasks : data.tasks.filter(t => has(t.task_name, t.details))).slice(0, 6),
       events: data.events.filter(e => has(e.title, e.location, e.description)).slice(0, 6),
-      expenses: data.expenses.filter(e => has(e.memo, e.category)).slice(0, 6),
+      expenses: (hits.q === q.trim() ? hits.expenses : data.expenses.filter(e => has(e.memo, e.category))).slice(0, 6),
       files: data.files.filter(f => has(f.file_name)).slice(0, 6),
     };
   }
@@ -164,7 +164,7 @@ export default function TodayPage() {
 
       {results && (
         resultCount === 0
-          ? <div className="glass-card"><p className="muted" style={{ margin: 0 }}>{full && (q.trim().length < 2 || noteHits.q === q.trim()) ? `ไม่พบ “${q.trim()}” ครับ` : 'กำลังค้นหา…'}</p></div>
+          ? <div className="glass-card"><p className="muted" style={{ margin: 0 }}>{full && (q.trim().length < 2 || hits.q === q.trim()) ? `ไม่พบ “${q.trim()}” ครับ` : 'กำลังค้นหา…'}</p></div>
           : (
             <div className="list-stack">
               {results.notes.length > 0 && <Card title="📝 โน้ต">{results.notes.map(n => <Link key={n.id} href={`/dashboard?id=${n.id}`} className="result-row"><b>{n.title || '(ไม่มีหัวข้อ)'}</b><span className="muted">{(n.content || '').slice(0, 60)}</span></Link>)}</Card>}
@@ -187,14 +187,14 @@ export default function TodayPage() {
             ))}
           </Card>
 
-          <Card title={`✅ งานที่ค้าง${openTasks.length ? ` (${openTasks.length})` : ''}`} href="/dashboard/tasks">
+          <Card title={`✅ งานที่ค้าง${data.open ? ` (${data.open})` : ''}`} href="/dashboard/tasks">
             {openTasks.length === 0 && <p className="muted" style={{ margin: 0 }}>ไม่มีงานค้าง 🎉</p>}
             {openTasks.slice(0, 5).map(t => (
               <div key={t.id} className="task-line">
                 <input type="checkbox" className="big-check" aria-label={`ทำเสร็จแล้ว: ${t.task_name}`} checked={!!t.is_done} onChange={() => toggleTask(t)} />
                 {/* only the box marks it done — the name opens the task's details */}
                 <Link href={`/dashboard/tasks?id=${t.id}`} className="task-line-name" data-act="open-task">{t.task_name}</Link>
-                {t.details && <TaskProgress details={t.details} variant={pstyle} />}
+                {t.details && <TaskProgress task={t} variant={pstyle} />}
                 {t.due_at && <DueChip task={t} />}
               </div>
             ))}

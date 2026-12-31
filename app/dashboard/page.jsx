@@ -603,7 +603,7 @@ function NotesPageInner() {
       } catch { /* offline / signed out: try again next time */ }
       busy = false;
     };
-    const timer = setInterval(check, 10000);
+    const timer = setInterval(check, 20000);
     const onVis = () => { if (document.visibilityState === 'visible') check(); };
     document.addEventListener('visibilitychange', onVis);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVis); };

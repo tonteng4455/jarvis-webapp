@@ -4,13 +4,15 @@
 // with add / edit / delete-with-undo. Supports ?id=... (auto-open from
 // a LIFF link) and ?new=1 (open the add form).
 
-import { useState, useEffect, useCallback, Suspense } from 'react';
+import { useState, useEffect, useRef, Suspense } from 'react';
 import { consumeDeepLinkId } from '../../../lib/deepLink';
 import { useSearchParams } from 'next/navigation';
 import { BY_EDITED, BY_OLDEST, SortSolo, useSortPref, stampOf } from '../_sort';
 import { DashNav, CategorySelect, EXPENSE_CATEGORIES } from '../_components';
 import { ActionSheet } from '../_actionSheet';
-import { apiGet, DraftNote, ResumeDraft, ErrorState, Fab, ListSkeleton, useDraft, useRefreshOnReturn, useToast, withoutPending } from '../_ui';
+import { apiGet, DraftNote, ResumeDraft, ErrorState, Fab, ListSkeleton, pendingDeletes, useDraft, useRefreshOnReturn, useToast } from '../_ui';
+import { ScrollMore, usePagedList } from '../_paged';
+import { addNew, sumExpenses, thaiMonth } from '../../../lib/paging';
 
 const EXP_SORTS = [
   BY_EDITED,
@@ -40,6 +42,13 @@ function dayLabel(iso) {
   if (dayKey(iso) === dayKey(t.toISOString())) return 'วันนี้';
   if (dayKey(iso) === dayKey(y.toISOString())) return 'เมื่อวาน';
   return d.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+// the totals without these entries
+function without(totals, entries) {
+  if (!totals || !entries.length) return totals;
+  const off = sumExpenses(entries, thaiMonth());
+  return { ...totals, count: totals.count - off.count, net: totals.net - off.net, monthIn: totals.monthIn - off.monthIn, monthOut: totals.monthOut - off.monthOut };
 }
 
 function ExpenseEditor({ expense, categories, onSave, onCancel, onDelete }) {
@@ -92,11 +101,9 @@ function ExpenseEditor({ expense, categories, onSave, onCancel, onDelete }) {
 }
 
 function ExpensesPageInner() {
-  const [sortKey, pickSort] = useSortPref('jarvis_expenses_sort', EXP_SORTS);
+  const [sortKey, pickSort, sortReady] = useSortPref('jarvis_expenses_sort', EXP_SORTS);
   const toast = useToast();
   const searchParams = useSearchParams();
-  const [expenses, setExpenses] = useState(null);
-  const [error, setError] = useState(false);
   const [editingId, setEditingId] = useState(searchParams.get('id'));
   useEffect(() => { consumeDeepLinkId(); }, []);
   const [adding, setAdding] = useState(searchParams.get('new') === '1');
@@ -104,15 +111,30 @@ function ExpensesPageInner() {
   const [exporting, setExporting] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);               // phone: the "⋯" menu
 
-  const load = useCallback(async () => {
-    setError(false);
-    try {
-      const data = await apiGet('/api/expenses');
-      setExpenses(withoutPending(data.expenses));
-    } catch (e) { if (e.message !== 'unauthorized') setError(true); }
-  }, []);
-  useEffect(() => { load(); }, [load]);
+  // The entries come page by page, so the totals are counted by the server over ALL of them. An entry on its way out (deleted, still
+  // undo-able) is still in those totals: `leaving` holds such rows, and they are taken off again when the totals are shown.
+  const [totals, setTotals] = useState(null);
+  const [leaving, setLeaving] = useState({});
+  const list = usePagedList({
+    path: '/api/expenses', field: 'expenses', scope: filter === 'all' ? '' : `type=${filter}`, sort: sortKey, enabled: sortReady,
+    covers: (have, want) => have === want || have === '', keep: () => true,
+    onPage: (d, first) => {
+      if (first) setTotals(d.totals);
+      setLeaving(prev => { const next = {}; for (const e of [...Object.values(prev), ...d.expenses]) if (pendingDeletes.has(String(e.id))) next[e.id] = e; return next; });
+    },
+  });
+  const { items: expenses, mutate: setExpenses, error, refresh: load } = list;
   useRefreshOnReturn(load);
+
+  // a link straight to an entry (?id=) that is not on the first page: fetch it by itself
+  const wanted = useRef(editingId);
+  useEffect(() => {
+    const id = wanted.current;
+    if (!id || !expenses) return;
+    wanted.current = null;
+    if (expenses.some(e => String(e.id) === String(id))) return;
+    apiGet(`/api/expenses?ids=${encodeURIComponent(id)}`).then(d => { if (d.expenses?.length) setExpenses(prev => addNew(prev, d.expenses), false); }).catch(() => {});
+  }, [expenses, setExpenses]);
 
   async function exportToSheet() {
     setExporting(true);
@@ -136,7 +158,7 @@ function ExpensesPageInner() {
   // used (so a custom one stays selectable next time).
   const categoryOptions = (() => {
     const defaults = new Set(EXPENSE_CATEGORIES.map(c => c.key));
-    const used = [...new Set((expenses || []).map(e => e.category).filter(Boolean))].filter(cat => !defaults.has(cat));
+    const used = [...new Set([...(totals?.categories || []), ...(expenses || []).map(e => e.category)].filter(Boolean))].filter(cat => !defaults.has(cat));
     return [...EXPENSE_CATEGORIES, ...used.map(cat => ({ key: cat, label: `🏷️ ${cat}` }))];
   })();
 
@@ -166,32 +188,25 @@ function ExpensesPageInner() {
     toast.undoableDelete({
       id: exp.id,
       label: `ลบรายการ ${money(exp.amount)} บาทแล้ว`,
-      remove: () => { setExpenses(prev => prev?.filter(x => x.id !== exp.id)); setEditingId(null); },
+      remove: () => { setExpenses(prev => prev?.filter(x => x.id !== exp.id)); setLeaving(l => ({ ...l, [exp.id]: exp })); setEditingId(null); },
       commit: async () => {
         try {
           const res = await fetch(`/api/expenses/${exp.id}`, { method: 'DELETE', keepalive: true });
           if (!res.ok) throw new Error(String(res.status));
-        } catch (e) { toast.show('❌ ลบไม่สำเร็จ', { tone: 'error' }); load(); }
+          setTotals(t => without(t, [exp]));                  // gone for good: off the totals themselves
+          setLeaving(({ [exp.id]: _, ...rest }) => rest);
+        } catch (e) { toast.show('❌ ลบไม่สำเร็จ', { tone: 'error' }); setLeaving(({ [exp.id]: _, ...rest }) => rest); load(); }
       },
-      restore: () => setExpenses(prev => prev ? [...prev, exp].sort((a, b) => b.created_at.localeCompare(a.created_at)) : prev),
+      restore: () => { setLeaving(({ [exp.id]: _, ...rest }) => rest); setExpenses(prev => prev ? addNew(prev, [exp]) : prev); },
     });
   }
 
   // ---- derived numbers ----
-  const list = expenses || [];
-  let net = 0, monthIn = 0, monthOut = 0;
-  const now = new Date();
-  for (const e of list) {
-    const amt = parseFloat(e.amount) || 0;
-    net += e.type === 'income' ? amt : -amt;
-    const d = new Date(e.created_at);
-    if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()) {
-      if (e.type === 'income') monthIn += amt; else monthOut += amt;
-    }
-  }
+  const rows = expenses || [];
+  const { count, net, monthIn, monthOut } = without(totals, Object.values(leaving)) || { count: rows.length, net: 0, monthIn: 0, monthOut: 0 };
   const made = e => Date.parse(e.created_at) || 0, amt = e => parseFloat(e.amount) || 0;
   const by = { updated: (a, b) => stampOf(b) - stampOf(a), newest: (a, b) => made(b) - made(a), oldest: (a, b) => made(a) - made(b), big: (a, b) => amt(b) - amt(a), small: (a, b) => amt(a) - amt(b) }[sortKey] || ((a, b) => stampOf(b) - stampOf(a));
-  const shown = [...(filter === 'all' ? list : list.filter(e => e.type === filter))].sort(by);
+  const shown = [...(filter === 'all' ? rows : rows.filter(e => (e.type === 'income') === (filter === 'income')))].sort(by);
   const flat = !GROUPED_SORTS.includes(sortKey);
   const groups = [];
   if (flat) { if (shown.length) groups.push({ k: 'flat', label: null, items: shown }); }
@@ -210,7 +225,7 @@ function ExpensesPageInner() {
       </div>
 
       <ResumeDraft draftKey="expense:new" active={adding} onResume={() => setAdding(true)} label="มีรายการรายรับ-รายจ่ายที่พิมพ์ค้างไว้" />
-      {error && <ErrorState onRetry={() => { setExpenses(null); load(); }} />}
+      {error && <ErrorState onRetry={list.retry} />}
       {!error && expenses === null && <ListSkeleton />}
 
       {expenses && (
@@ -244,7 +259,7 @@ function ExpensesPageInner() {
           </div>
 
           {adding && <div style={{ marginBottom: '0.8rem' }}><ExpenseEditor key="new" expense={{}} categories={categoryOptions} onSave={saveExpense} onCancel={() => setAdding(false)} /></div>}
-          {list.length === 0 && !adding && <div className="glass-card"><p className="muted" style={{ margin: 0 }}>ยังไม่มีรายการครับ กด ➕ เพิ่ม หรือพิมพ์บอก Jarvis ในแชท LINE ได้เลย</p></div>}
+          {count === 0 && !adding && <div className="glass-card"><p className="muted" style={{ margin: 0 }}>ยังไม่มีรายการครับ กด ➕ เพิ่ม หรือพิมพ์บอก Jarvis ในแชท LINE ได้เลย</p></div>}
 
           {groups.map(g => (
             <section key={g.k} style={{ marginBottom: '0.9rem' }}>
@@ -267,6 +282,7 @@ function ExpensesPageInner() {
               </div>
             </section>
           ))}
+          <ScrollMore list={list} />
         </>
       )}
       {!adding && !editingId && <Fab onClick={() => { setEditingId(null); setAdding(true); }} label="เพิ่มรายการ" />}

@@ -13,13 +13,14 @@ export const BY_TITLE = { key: 'title', icon: '🔤', label: 'ชื่อ ก�
 export const stampOf = r => Date.parse(r?.updated_at || r?.created_at || '') || 0;
 export const thCompare = (a, b) => String(a || '').trim().localeCompare(String(b || '').trim(), 'th');
 
-// → [key, setKey]; `options` = [{ key, icon, label }], the first is the default unless `def` says otherwise
+// → [key, setKey, ready]; ready = the saved choice has been read (lists that ask the server for an order wait for it). `options` = [{ key, icon, label }], the first is the default unless `def` says otherwise
 export function useSortPref(storageKey, options, def) {
   const first = def || options[0].key;
   const [key, setKey] = useState(first);
-  useEffect(() => { try { const v = localStorage.getItem(storageKey); if (options.some(o => o.key === v)) setKey(v); } catch { /* no storage */ } }, [storageKey]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const [ready, setReady] = useState(false);
+  useEffect(() => { try { const v = localStorage.getItem(storageKey); if (options.some(o => o.key === v)) setKey(v); } catch { /* no storage */ } setReady(true); }, [storageKey]);   // eslint-disable-line react-hooks/exhaustive-deps
   const pick = k => { setKey(k); try { localStorage.setItem(storageKey, k); } catch { /* ok */ } };
-  return [key, pick];
+  return [key, pick, ready];
 }
 
 // inField: the button sits inside a `.note-search-wrap` (the search box) and the menu opens under it; otherwise it is a small stand-alone button.

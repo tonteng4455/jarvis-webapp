@@ -1,13 +1,13 @@
 'use client';
-// app/dashboard/tasks/page.jsx — Task editor (Premium only): checkbox
-// to mark done, archive, delete, and a recurring routine (daily/
+// app/dashboard/tasks/page.jsx — Task editor: checkbox to mark done, archive, delete, and a recurring routine (daily/
 // weekly/monthly) that syncs a reminder to Google Calendar.
 
 import { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import { consumeDeepLinkId } from '../../../lib/deepLink';
 import { useSearchParams } from 'next/navigation';
 import { DashNav } from '../_components';
-import { apiGet, ErrorState, Fab, ListSkeleton, useRefreshOnReturn, useToast, withoutPending } from '../_ui';
+import { apiGet, ErrorState, Fab, ListSkeleton, useRefreshOnReturn, useToast } from '../_ui';
+import { ScrollMore, usePagedList } from '../_paged';
 import { DueChip, DuePicker } from '../_due';
 import { ActionSheet } from '../_actionSheet';
 import { TaskEditorModal, ConvertToEventSheet, PRIORITY_COLOR, PRIORITY_LABEL } from '../_taskEditor';
@@ -17,6 +17,7 @@ import { completeAllChecks, formatMoment } from '../../../lib/taskChecks';
 import { TaskProgress, PROGRESS_STYLES, useProgressStyle } from '../_taskProgress';
 import { dueState, sortTasks } from '../../../lib/taskDue';
 import { AddedBy } from '../_space';
+import { addNew } from '../../../lib/paging';
 import { BY_EDITED, BY_OLDEST, BY_TITLE, SortSolo, useSortPref, stampOf, thCompare } from '../_sort';
 
 const TASK_SORTS = [BY_EDITED, { key: 'due', icon: '⏰', label: 'ใกล้ครบกำหนดก่อน' }, BY_OLDEST, BY_TITLE];
@@ -102,7 +103,7 @@ function TaskRow({ task, onUpdate, onDelete, onOpen, onConvert, autoEditId, psty
         <div style={{ flex: 1, minWidth: 0, cursor: 'pointer' }} onClick={() => onOpen(task)} role="button" tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter') onOpen(task); }} title="แตะเพื่อแก้ไข / ดูรายละเอียด">
           <div style={{ fontSize: '0.9rem', textDecoration: task.is_done ? 'line-through' : 'none' }}>{task.task_name} <AddedBy item={task} /></div>
-          {task.details && <div style={{ marginTop: '0.2rem' }}><TaskProgress details={task.details} variant={pstyle} /></div>}
+          {task.details && <div style={{ marginTop: '0.2rem' }}><TaskProgress task={task} variant={pstyle} /></div>}
           {task.is_done && task.done_at && <div className="muted" style={{ fontSize: '0.72rem' }}>✓ เสร็จเมื่อ {formatMoment(task.done_at)}</div>}
           {detailsPreview && <div className="muted" style={{ fontSize: '0.78rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{detailsPreview}</div>}
           <div className="muted">
@@ -155,26 +156,42 @@ export default function TasksPage() {
 
 function TasksPageInner() {
   const toast = useToast();
-  const [tasks, setTasks] = useState(null);
-  const [error, setError] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
-  const [status, setStatus] = useState(null);
   const [convert, setConvert] = useState(null);     // { task, to: null | 'event' } — the "เปลี่ยนเป็น…" flow
   const [editor, setEditor] = useState(null);          // null | 'new' | the task being edited
-  const [sortKey, pickSort] = useSortPref('jarvis_tasks_sort', TASK_SORTS);
+  const [sortKey, pickSort, sortReady] = useSortPref('jarvis_tasks_sort', TASK_SORTS);
   const [pstyle, pickPstyle] = useProgressStyle();            // how a checklist's progress is drawn: bar · donut · 2/5 · 40%
   const searchParams = useSearchParams();
   const autoEditId = searchParams.get('id');
 
-  const load = useCallback(async (archived = showArchived) => {
-    setError(false);
-    try {
-      const data = await apiGet(`/api/tasks?archived=${archived}`);
-      setTasks(sortTasks(withoutPending(data.tasks)));
-    } catch (e) { if (e.message !== 'unauthorized') setError(true); }
-  }, [showArchived]);
+  const list = usePagedList({ path: '/api/tasks', field: 'tasks', scope: `archived=${showArchived}`, sort: sortKey, enabled: sortReady });
+  const { items: tasks, mutate: setTasks, error, refresh: load } = list;
 
-  useEffect(() => { load(); }, [load]);
+  // The list only carries the beginning of each task's details (`partial`): get the whole text before it is edited or converted, so a
+  // cut-off text can never be saved over the real one. → the whole task, or null (offline — a toast says so)
+  async function whole(task) {
+    if (!task?.partial) return task;
+    try {
+      const full = (await apiGet(`/api/tasks?ids=${encodeURIComponent(task.id)}`)).tasks?.[0];
+      if (full && !full.partial) { setTasks(prev => prev?.map(t => (t.id === full.id ? { ...t, details: full.details, partial: false } : t)), false); return { ...task, details: full.details, partial: false }; }
+      toast.show('❌ ไม่พบงานนี้แล้ว อาจถูกลบไปจากที่อื่น', { tone: 'error' }); load();
+    } catch (e) { if (e.message !== 'unauthorized') toast.show('📶 เปิดงานไม่สำเร็จ (อินเทอร์เน็ตหลุด) ลองอีกครั้ง', { tone: 'warn' }); }
+    return null;
+  }
+  const opening = useRef(0);
+  async function openTask(task) { const n = ++opening.current; const t = await whole(task); if (t && n === opening.current) setEditor(t); }
+  async function startConvert(task) { const t = await whole(task); if (t) setConvert({ task: t, to: null }); }
+
+  // a link straight to a task (?id=) that is not on the first page: fetch it by itself
+  const wanted = useRef(autoEditId);
+  useEffect(() => {
+    const id = wanted.current;
+    if (!id || !tasks) return;
+    wanted.current = null;
+    if (tasks.some(t => String(t.id) === String(id))) return;
+    apiGet(`/api/tasks?ids=${encodeURIComponent(id)}`).then(d => { const t = d.tasks?.[0]; if (t && !t.archived) setTasks(prev => addNew(prev, [t]), false); }).catch(() => {});
+  }, [tasks, setTasks]);
+
   useRefreshOnReturn(load);
   useEffect(() => {
     if (searchParams.get('new') !== '1') return;
@@ -195,13 +212,8 @@ function TasksPageInner() {
       if (d.dropped?.length) toast.show('⚠️ บันทึกงานแล้ว แต่ยังเก็บกำหนดส่ง/รายละเอียดไม่ได้ (ต้องรัน tasks_due.sql และ tasks_details.sql ใน Supabase)', { tone: 'warn', duration: 8000 });
       load(); return d.task || null;
     }
-    const data = await res.json().catch(() => ({}));
     if (quiet) return null;
-    if (data.error === 'quota_reached') {
-      setStatus(`✅ คุณมีงานครบ ${data.limit} รายการแล้วครับ (สูงสุดสำหรับ Free) ลองลบงานเก่าที่ไม่ใช้แล้ว หรืออัปเกรด Premium เพื่อเพิ่มได้ไม่จำกัด`);
-    } else {
-      toast.show('❌ เพิ่มงานไม่สำเร็จ', { tone: 'error' });
-    }
+    toast.show('❌ เพิ่มงานไม่สำเร็จ', { tone: 'error' });
     return null;
   }
 
@@ -216,7 +228,8 @@ function TasksPageInner() {
   async function updateTask(id, patch) {
     const touched = { ...patch, updated_at: new Date().toISOString() };          // so "edited most recently first" is right at once
     // finishing a task ticks its open sub-checkboxes (the server does the same): show it at once
-    const apply = t => (t.id !== id ? t : { ...t, ...touched, ...(patch.is_done === true ? { details: completeAllChecks(t.details) ?? t.details, done_at: touched.updated_at } : patch.is_done === false ? { done_at: null } : null) });
+    const ticked = t => (t.partial ? { checks: t.checks?.replace(/^\d+/, t.checks.split('/')[1]) } : { details: completeAllChecks(t.details) ?? t.details });
+    const apply = t => (t.id !== id ? t : { ...t, ...touched, ...('details' in patch ? { partial: false } : null), ...(patch.is_done === true ? { ...ticked('details' in patch ? { details: patch.details } : t), done_at: touched.updated_at } : patch.is_done === false ? { done_at: null } : null) });
     setTasks(prev => prev && ('due_at' in patch ? sortTasks(prev.map(apply)) : prev.map(apply)));
     let res;
     try { res = await fetch(`/api/tasks/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch), keepalive: true }); }
@@ -234,7 +247,7 @@ function TasksPageInner() {
     if ('archived' in patch) load();
     if ('is_done' in patch) {                         // what the server ended up with (its sub-checkbox ticks, the time it was finished)
       const j = await res.clone().json().catch(() => null);
-      if (j?.task) setTasks(prev => prev?.map(t => (t.id === id ? { ...t, details: j.task.details, done_at: j.task.done_at ?? t.done_at } : t)));
+      if (j?.task) setTasks(prev => prev?.map(t => (t.id === id ? { ...t, details: j.task.details, partial: false, done_at: j.task.done_at ?? t.done_at } : t)));
     }
     return true;
   }
@@ -273,26 +286,26 @@ function TasksPageInner() {
         <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
           <SortSolo options={TASK_SORTS} value={sortKey} onChange={pickSort} />
           <SortSolo options={PROGRESS_STYLES} value={pstyle} onChange={pickPstyle} glyph="📊" label="ความก้าวหน้า" />
-          <button className="glass-btn-outline" onClick={() => { const v = !showArchived; setShowArchived(v); setTasks(null); load(v); }}>
+          <button className="glass-btn-outline" onClick={() => setShowArchived(v => !v)}>
             {showArchived ? '⬅️ กลับไปงานปกติ' : '🗄️ ดูคลังเก็บ'}
           </button>
         </div>
       </div>
-      {status && <p className="text-white-muted" style={{ marginBottom: '0.8rem' }}>{status}</p>}
       {!showArchived && <AddBar onOpen={() => setEditor('new')} />}
-      {error && <ErrorState onRetry={() => { setTasks(null); load(); }} />}
+      {error && <ErrorState onRetry={list.retry} />}
       {!error && tasks === null && <ListSkeleton />}
       {tasks?.length === 0 && <div className="glass-card"><p className="muted" style={{ margin: 0 }}>{showArchived ? 'ยังไม่มีงานในคลังเก็บ' : 'ไม่มีงานค้างครับ 🎉'}</p></div>}
       <div className="list-stack">
-        {orderTasks(tasks, sortKey)?.map(t => <TaskRow key={t.id} pstyle={pstyle} task={t} onUpdate={updateTask} onDelete={deleteTask} onOpen={setEditor} onConvert={t => setConvert({ task: t, to: null })} autoEditId={autoEditId} />)}
+        {orderTasks(tasks, sortKey)?.map(t => <TaskRow key={t.id} pstyle={pstyle} task={t} onUpdate={updateTask} onDelete={deleteTask} onOpen={openTask} onConvert={startConvert} autoEditId={autoEditId} />)}
       </div>
+      <ScrollMore list={list} />
       {!showArchived && <Fab onClick={() => setEditor('new')} label="เพิ่มงาน" />}
       {editor && (
         <TaskEditorModal key={editor === 'new' ? 'new' : editor.id} task={editor === 'new' ? null : editor}
           onCreate={createTask} onUpdate={updateTask} onDiscard={discardTask} onClose={() => setEditor(null)}
           onArchive={t => { updateTask(t.id, { archived: !t.archived }); setEditor(null); }}
           onDelete={t => { setEditor(null); deleteTask(t); }}
-          onConvert={t => setConvert({ task: t, to: null })} />
+          onConvert={startConvert} />
       )}
       {convert && !convert.to && (
         <ConvertChooser from="task" recurring={!!(convert.task.recurrence || convert.task.google_event_id)} onCancel={() => setConvert(null)}

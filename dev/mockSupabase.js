@@ -10,6 +10,8 @@
 // into a production run — the import is gated on NODE_ENV.
 
 import { seed } from './mockSeed';
+import { checkCounts } from '../lib/taskChecks';
+import { sumExpenses } from '../lib/paging';
 
 const DEFAULTS = {
   notes: () => ({ pinned: false, archived: false, images: [], color: 'default', category: 'general', sort_order: null }),
@@ -30,7 +32,9 @@ export function resetMockDb() { globalThis.__mockDb = seed(); }
 
 const clone = v => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
 
+const numeric = v => typeof v === 'number' || (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v));       // money is a numeric column; the seed writes it as text
 function cmp(a, b) {
+  if (numeric(a) && numeric(b)) { a = Number(a); b = Number(b); }
   if (a === b) return 0;
   return a < b ? -1 : 1;
 }
@@ -54,6 +58,10 @@ function matchesOr(row, conds) {
   });
 }
 
+const STAMPED = ['tasks', 'expenses', 'calendar_events', 'user_files'];       // updated_at.sql: a trigger keeps the time of the last change
+// MOCK_NO_LIGHT=1 pretends list_light.sql has not been run
+const LIGHT_COLS = ['details_preview', 'details_checks'];
+
 class Query {
   constructor(table) {
     this.table = table;
@@ -72,6 +80,7 @@ class Query {
     if (this.op === 'select') this.op = 'select';
     this.wantRows = true;
     if (opts?.head) this.countOnly = true;
+    if (opts?.count) this.wantCount = true;
     return this;
   }
   insert(p) { this.op = 'insert'; this.payload = p; return this; }
@@ -119,7 +128,7 @@ class Query {
     const out = { ...base, ...row };
     if (out.id === undefined && this.table !== 'users') out.id = globalThis.crypto.randomUUID();
     if (!out.created_at) out.created_at = now;
-    if (['notes', 'users'].includes(this.table) && !out.updated_at) out.updated_at = now;
+    if (['notes', 'users', ...STAMPED].includes(this.table) && !out.updated_at) out.updated_at = now;
     return out;
   }
   _run() {
@@ -127,8 +136,12 @@ class Query {
     if (process.env.MOCK_NO_PREVIEW && this.op === 'select' && this.table === 'notes' && /\bcontent_preview\b/.test(this.cols || '')) {
       return { data: null, error: { message: "Could not find the 'content_preview' column of 'notes' in the schema cache" } };
     }
+    if (process.env.MOCK_NO_LIGHT && this.op === 'select' && this.table === 'tasks') {
+      const gone = LIGHT_COLS.find(c => new RegExp(`\\b${c}\\b`).test(this.cols || ''));
+      if (gone) return { data: null, error: { code: '42703', message: `column tasks.${gone} does not exist`, hint: 'Perhaps you meant to reference the column "tasks.details".' } };
+    }
     const rows = this._rows();
-    let result;
+    let result, total = null;
     if (this.op === 'insert') {
       const list = (Array.isArray(this.payload) ? this.payload : [this.payload]).map(p => this._fill(clone(p)));
       rows.push(...list);
@@ -145,13 +158,14 @@ class Query {
       });
     } else if (this.op === 'update') {
       result = this._match(rows);
-      for (const r of result) Object.assign(r, clone(this.payload));
+      for (const r of result) { Object.assign(r, clone(this.payload)); if (STAMPED.includes(this.table)) r.updated_at = new Date().toISOString(); }
     } else if (this.op === 'delete') {
       result = this._match(rows);
       const gone = new Set(result);
       db()[this.table] = rows.filter(r => !gone.has(r));
     } else {
       result = this._sort(this._match(rows));
+      total = result.length;
       if (this.rangeFrom != null) result = result.slice(this.rangeFrom, this.rangeTo + 1);
       if (this.limitN != null) result = result.slice(0, this.limitN);
     }
@@ -166,12 +180,16 @@ class Query {
       const wantsContent = /(^|[ ,])content([ ,]|$)/.test(this.cols);
       result = result.map(r => { const o = { ...r, content_preview: String(r.content ?? '').slice(0, 200) }; if (!wantsContent) delete o.content; return o; });
     }
+    if (this.op === 'select' && this.table === 'tasks' && LIGHT_COLS.some(c => (this.cols || '').includes(c))) {
+      const wantsDetails = /(^|[ ,])details([ ,]|$)/.test(this.cols);
+      result = result.map(r => { const c = checkCounts(r.details); const o = { ...r, details_preview: String(r.details ?? '').slice(0, 200), details_checks: c.total ? `${c.done}/${c.total}` : null }; if (!wantsDetails) delete o.details; return o; });
+    }
     if (this.mode === 'single') {
       if (result.length !== 1) return { data: null, error: { message: `expected 1 row, got ${result.length}` } };
       return { data: result[0], error: null };
     }
     if (this.mode === 'maybe') return { data: result[0] ?? null, error: null };
-    return { data: result, error: null };
+    return { data: result, error: null, ...(this.wantCount ? { count: total } : {}) };
   }
   then(resolve, reject) {
     try { return Promise.resolve(this._run()).then(resolve, reject); } catch (e) { return Promise.reject(e).then(resolve, reject); }
@@ -200,7 +218,11 @@ export function mockSupabase() {
     from: table => new Query(table),
     rpc: async (name, args) => {
       if (name === 'merge_accounts') { mergeAccountsMock(args?.p_from, args?.p_to); return { data: null, error: null }; }
-      return name === 'effective_quota_bytes' ? { data: 1073741824, error: null } : { data: null, error: null };
+      if (name === 'expense_totals') {
+        if (process.env.MOCK_NO_LIGHT) return { data: null, error: { code: 'PGRST202', message: 'Could not find the function public.expense_totals(p_from, p_to, p_user) in the schema cache' } };
+        return { data: sumExpenses((db().expenses || []).filter(e => e.user_id === args.p_user), { from: args.p_from, to: args.p_to }), error: null };
+      }
+      return { data: null, error: null };
     },
   };
 }

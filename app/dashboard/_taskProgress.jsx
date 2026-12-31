@@ -3,7 +3,7 @@
 // a thin bar · a donut · 2/5 · 40%. Only tasks that HAVE sub-checkboxes show anything. The choice is remembered on this device.
 
 import { useSortPref } from './_sort';
-import { checkCounts } from '../../lib/taskChecks';
+import { taskCounts } from '../../lib/taskLight';
 
 export const PROGRESS_STYLES = [
   { key: 'bar', icon: '➖', label: 'แถบบางๆ' },
@@ -13,8 +13,8 @@ export const PROGRESS_STYLES = [
 ];
 export const useProgressStyle = () => useSortPref('jarvis_task_progress', PROGRESS_STYLES);
 
-export function TaskProgress({ details, variant = 'bar' }) {
-  const { done, total, pct } = checkCounts(details);
+export function TaskProgress({ task, variant = 'bar' }) {
+  const { done, total, pct } = taskCounts(task);
   if (!total) return null;
   const full = done === total;
   const say = `ทำแล้ว ${done} จาก ${total} ข้อ (${pct}%)`;

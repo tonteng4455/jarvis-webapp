@@ -4,6 +4,8 @@ import { cookies } from 'next/headers';
 import { getSpaceSession as getPremiumSession, attachCreators } from '../../../lib/space';
 import { supabaseAdmin } from '../../../lib/supabaseAdmin';
 import { callBotInternal } from '../../../lib/botWorker';
+import { askWithout, cut, readPage, rowsByIds } from '../../../lib/paging';
+import { allRows } from '../../../lib/noteTreeDb';
 import { SERIES_SELECT, BASE_SELECT, expandSeries, ruleFromForm, localDate, externalFromToday } from '../../../lib/calendarSeries';
 
 // Mirrors reconcileWithGoogle() in the bot Worker exactly — a row is
@@ -20,6 +22,34 @@ function reconcileWithGoogle(localRows, googleEventIds, checkedCalendarIds, targ
     if (!cal || !checkedSet.has(cal)) return true;
     return remoteIds.has(r.google_event_id);
   });
+}
+
+const pastMissing = new Set();        // columns this database does not have yet (event_recurrence.sql, updated_at.sql)
+
+// Repeating appointments are one row each but many dates, so the database cannot page this list by itself: the order is worked out here
+// from a tiny index (id, date, title, stamps), and only the rows of the page asked for are read in full.
+async function pastPage(supabase, session, { offset, limit, sort }, nowIso) {
+  const failed = () => NextResponse.json({ error: 'db_error' }, { status: 500 });
+  const ask = run => askWithout(pastMissing, ['recurrence_rule', 'updated_at'], run);
+  const mine = cols => supabase.from('calendar_events').select(cols).eq('user_id', session.lineUserId).neq('status', 'cancelled');
+  const stamps = gone => `, created_at${gone.has('updated_at') ? '' : ', updated_at'}`;
+  const index = await ask(gone => allRows(() => { let q = mine(`id, title, start_time${stamps(gone)}`).lt('start_time', nowIso); if (!gone.has('recurrence_rule')) q = q.is('recurrence_rule', null); return q.order('id'); }));
+  if (index.error) return failed();
+  let dates = [];
+  if (!pastMissing.has('recurrence_rule')) {
+    const r = await ask(gone => mine(SERIES_SELECT + stamps(gone)).not('recurrence_rule', 'is', null).order('start_time', { ascending: true }).limit(500));
+    if (!r.error) dates = expandSeries(r.data || [], new Date(Date.now() - 365 * 86400e3).toISOString(), nowIso, { max: 5000 });
+  }
+  const stamp = e => Date.parse(e.updated_at || e.created_at || '') || 0, th = new Intl.Collator('th');
+  const newest = (a, b) => (Date.parse(b.start_time) - Date.parse(a.start_time)) || String(a.key || a.id).localeCompare(String(b.key || b.id));
+  const by = sort === 'title' ? (a, b) => th.compare(String(a.title || '').trim(), String(b.title || '').trim()) || newest(a, b)
+    : sort === 'updated' ? (a, b) => (stamp(b) - stamp(a)) || newest(a, b) : newest;
+  const want = cut([...index.data, ...dates].sort(by).slice(offset, offset + limit + 1), limit);
+  const plain = want.rows.filter(e => !e.key).map(e => e.id);
+  const full = await rowsByIds(group => ask(gone => mine((gone.has('recurrence_rule') ? BASE_SELECT : SERIES_SELECT) + stamps(gone)).in('id', group)), plain);
+  if (full.error) return failed();
+  const rows = new Map((await attachCreators(supabase, 'calendar_events', full.data, session)).map(r => [r.id, r]));
+  return NextResponse.json({ events: want.rows.map(e => (e.key ? e : rows.get(e.id))).filter(Boolean), more: want.more });
 }
 
 export async function GET(request) {
@@ -41,6 +71,9 @@ export async function GET(request) {
   const ranged = !!(from && to && !Number.isNaN(Date.parse(from)) && !Number.isNaN(Date.parse(to)));
 
   const supabase = supabaseAdmin();
+  // ?past=true&offset=&limit=&sort= — one page of what is over ("ผ่านมาแล้ว" grows for ever) → { events, more }
+  const page = past && !ranged && searchParams.has('offset') ? readPage(searchParams) : null;
+  if (page) return pastPage(supabase, session, page, nowIso);
   const limitParam = parseInt(searchParams.get('limit') || '', 10);
   const limitN = Number.isFinite(limitParam) ? Math.min(500, Math.max(1, limitParam)) : 500;
   // withSeries: false when event_recurrence.sql has not been run yet — then this is exactly the list from before repeating appointments

@@ -12,7 +12,8 @@ import { BY_EDITED, BY_TITLE, SortSolo, useSortPref, stampOf, thCompare } from '
 const CAL_SORTS = [BY_EDITED, { key: 'date', icon: '📅', label: 'ตามวันที่นัด' }, BY_TITLE];
 // list view only (the month grid is always by day). Rows with no stamp (Google-only events) come after the stamped ones, by date.
 function orderEvents(list, key, past) {
-  if (!list || key === 'date') return list;
+  if (!list || (key === 'date' && !past)) return list;
+  if (key === 'date') return [...list].sort((a, b) => Date.parse(b.start_time) - Date.parse(a.start_time));       // what is over: the latest first
   const stamped = e => !!(e.updated_at || e.created_at);
   const by = key === 'title' ? (a, b) => thCompare(a.title, b.title) : (a, b) => (Number(stamped(b)) - Number(stamped(a))) || (stampOf(b) - stampOf(a));
   return [...list].sort(by);
@@ -25,6 +26,7 @@ import { ConvertChooser, convertItem, eventToNotePayload } from '../_convert';
 import { dueInputs } from '../../../lib/taskDue';
 import { RepeatPicker, ScopeSheet, EMPTY_REPEAT, repeatPayload, repeatSummary } from '../_repeat';
 import { parseRRule, spanTh, dateTh } from '../../../lib/recur';
+import { ScrollMore, usePagedList } from '../_paged';
 import { apiGet, DraftNote, ResumeDraft, ErrorState, Fab, ListSkeleton, useDraft, useRefreshOnReturn, useToast, withoutPending } from '../_ui';
 import { AddedBy } from '../_space';
 import { ActionSheet } from '../_actionSheet';
@@ -320,13 +322,17 @@ function CalendarPageInner() {
   const [view, setView] = useState(deepLinkId ? 'list' : 'month'); // 'month' | 'list'
   const [cursor, setCursor] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
   const [selected, setSelected] = useState(ymd(today));
-  const [events, setEvents] = useState(null);
-  const [error, setError] = useState(false);
+  const [coming, setComing] = useState(null);
+  const [comingError, setError] = useState(false);
   const [editingId, setEditingId] = useState(deepLinkId || null);
   const [creating, setCreating] = useState(wantsNew);
   const [showPast, setShowPast] = useState(false);
   const [listMenu, setListMenu] = useState(false);              // phone: the "⋯" menu of the list view
-  const [sortKey, pickSort] = useSortPref('jarvis_calendar_sort', CAL_SORTS);
+  const [sortKey, pickSort, sortReady] = useSortPref('jarvis_calendar_sort', CAL_SORTS);
+  // "ที่ผ่านมาแล้ว" grows for ever, so it comes page by page as the person scrolls; the month and what is ahead come whole
+  const isPast = view === 'list' && showPast;
+  const past = usePagedList({ path: '/api/calendar', field: 'events', scope: 'past=true', sort: sortKey, enabled: isPast && sortReady, keyOf: kOf, covers: () => false });
+  const events = isPast ? past.items : coming, setEvents = isPast ? past.mutate : setComing, error = isPast ? past.error : comingError;
   const [cals, setCals] = useState(null);          // { connected, calendars, targetCalendarId, displayCalendarIds }
   const [showCals, setShowCals] = useState(false);
   const [calsBusy, setCalsBusy] = useState(false);
@@ -345,7 +351,9 @@ function CalendarPageInner() {
   }, [deepLinkId]);
   function chooseView(v) { setView(v); setEditingId(null); setCreating(false); try { localStorage.setItem('jarvis-cal-view', v); } catch (e) { /* ignore */ } }
 
+  const { refresh: refreshPast } = past;
   const load = useCallback(async () => {
+    if (isPast) return refreshPast();
     setError(false);
     try {
       let url;
@@ -353,16 +361,16 @@ function CalendarPageInner() {
         const { start, end } = monthGrid(cursor);
         url = `/api/calendar?from=${encodeURIComponent(start.toISOString())}&to=${encodeURIComponent(end.toISOString())}&include=google`;
       } else {
-        url = `/api/calendar?past=${showPast}${showPast ? '' : '&include=google'}`;
+        url = '/api/calendar?past=false&include=google';
       }
       const data = await apiGet(url);
-      setEvents(withoutPending(data.events));
+      setComing(withoutPending(data.events));
     } catch (e) {
       if (e.message !== 'unauthorized') setError(true);
     }
-  }, [view, cursor, showPast]);
+  }, [view, cursor, isPast, refreshPast]);
 
-  useEffect(() => { setEvents(null); load(); }, [load]);
+  useEffect(() => { if (!isPast) { setComing(null); load(); } }, [load, isPast]);          // (the past list starts itself)
   useRefreshOnReturn(load);
   useEffect(() => { apiGet('/api/calendar/calendars').then(setCals).catch(() => {}); }, []);
 
@@ -540,7 +548,7 @@ function CalendarPageInner() {
       {showCals && multi(cals) && <CalendarSettings cals={cals} onChange={changeCalendarSettings} busy={calsBusy} />}
 
       <ResumeDraft draftKey="event:new" active={!!creating} onResume={startCreate} label="มีนัดหมายที่พิมพ์ค้างไว้" />
-      {error && <ErrorState onRetry={() => { setEvents(null); load(); }} />}
+      {error && <ErrorState onRetry={isPast ? past.retry : () => { setEvents(null); load(); }} />}
 
       {!error && view === 'month' && (
         <>
@@ -612,6 +620,7 @@ function CalendarPageInner() {
               ? <EventEditor key={kOf(e)} cals={cals} event={e} onSave={saveEvent} onCancel={() => setEditingId(null)} onConvert={ev => setConvert({ ev, to: null })} onExtend={extendSeries} />
               : <EventCard key={kOf(e)} cals={cals} e={e} showDate onEdit={setEditingId} onCancel={cancelEvent} onConvert={ev => setConvert({ ev, to: null })} />)}
           </div>
+          {isPast && <ScrollMore list={past} />}
         </>
       )}
 

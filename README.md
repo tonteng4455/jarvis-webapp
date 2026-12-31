@@ -228,3 +228,9 @@ Every LINE-verified member of a group can open that group's notes, tasks and app
 - **⚙️ กลุ่ม tab** (`/dashboard/group`): Google of the group (connect / switch / disconnect through the bot's `/internal/group-settings`), the group's file-saving and quote switches, "my reminders for this group" (`group_push_optin`) and the 30-day trash (`/api/trash`; copies are made by `trashRow()` here and by the bot's `trashGroupRows()` for deletes from LINE). `group_trash.sql` creates `group_trash`, `group_push_optin`, `group_push_log` and `notes.updated_by`.
 - **Edit conflicts** (group notes only): the editor sends `base_updated_at`; if someone else saved since, `PATCH /api/notes/:id` answers 409 and the page offers keep-mine-as-new-note / take-theirs / overwrite (`force: true`).
 - Group reminders are sent by the bot's cron (Web Push to members who opted in); the notification opens `/api/space/enter?g=<id>&to=/dashboard/...`.
+
+## Lists that load bit by bit, and light tasks (`list_light.sql`)
+
+Tasks, money and past appointments load 50 rows, then the next 50 as the person scrolls near the end (`app/dashboard/_paged.jsx` + `lib/paging.js`; API: `?limit=&offset=&sort=`). Without `limit` the API answers as before, so an old copy of the app in an open tab keeps working. Task lists carry the first 200 characters of the details (`partial: true`) and the checklist progress counted by the database; the whole text is fetched with `?ids=` before a task is opened or converted. The money totals come from `expense_totals()` over all entries. Run `list_light.sql` once in each Supabase project; until then tasks are sent whole and the totals are added up from small rows.
+
+There is no storage / notes / tasks quota any more (the `/api/quota` route is gone); the daily AI limit in the bot is the only limit. The user cap + waitlist is unchanged.

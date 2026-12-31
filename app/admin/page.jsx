@@ -7,13 +7,6 @@
 
 import { useState, useEffect, useCallback } from 'react';
 
-function formatBytes(n) {
-  if (!n && n !== 0) return '-';
-  if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
-  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
-  return `${(n / 1024).toFixed(0)} KB`;
-}
-
 export default function AdminPage() {
   const [adminSecret, setAdminSecret] = useState('');
   const [unlocked, setUnlocked] = useState(false);
@@ -123,7 +116,6 @@ export default function AdminPage() {
               <th>ผู้ใช้</th>
               <th>เบอร์โทร</th>
               <th>สถานะ</th>
-              <th>พื้นที่</th>
               <th>จัดการ</th>
             </tr>
           </thead>
@@ -140,7 +132,6 @@ export default function AdminPage() {
                     ? <span style={{ color: 'var(--success)' }}>Premium ถึง {new Date(u.premium_until).toLocaleDateString('th-TH')}</span>
                     : <span className="muted">Free</span>}
                 </td>
-                <td data-label="พื้นที่">{formatBytes(u.used_storage_bytes)} / {formatBytes(u.storage_quota_bytes)}</td>
                 <td data-label="จัดการ" style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                   <button onClick={() => grantPremium(u.line_user_id)} className="glass-btn-outline" style={{ color: 'var(--text-primary)', background: 'var(--surface-muted)', borderColor: 'var(--border-strong)' }}>Grant/Extend</button>
                   <button onClick={() => revokePremium(u.line_user_id)} className="glass-btn-danger">Revoke</button>
@@ -148,7 +139,7 @@ export default function AdminPage() {
               </tr>
             ))}
             {users.length === 0 && (
-              <tr><td colSpan={5} style={{ textAlign: 'center', padding: '1.5rem' }} className="muted">ไม่พบผู้ใช้</td></tr>
+              <tr><td colSpan={4} style={{ textAlign: 'center', padding: '1.5rem' }} className="muted">ไม่พบผู้ใช้</td></tr>
             )}
           </tbody>
         </table>

@@ -21,7 +21,7 @@ const USER_CAP = Number(process.env.USER_CAP) > 0 ? Number(process.env.USER_CAP)
 const PREMIUM_CAP_BONUS_SLOTS = Number(process.env.PREMIUM_CAP_BONUS_SLOTS) > 0 ? Number(process.env.PREMIUM_CAP_BONUS_SLOTS) : 5;
 
 export async function POST(request) {
-  const { adminSecret, lineUserId, days, quotaBytes } = await request.json();
+  const { adminSecret, lineUserId, days } = await request.json();
 
   if (!adminSecret || adminSecret !== process.env.ADMIN_SECRET) {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
@@ -31,7 +31,6 @@ export async function POST(request) {
   }
 
   const extendDays = Number(days) > 0 ? Number(days) : 365;
-  const newQuota = Number(quotaBytes) > 0 ? Number(quotaBytes) : 5368709120; // 5GB default
 
   const supabase = supabaseAdmin();
 
@@ -52,7 +51,7 @@ export async function POST(request) {
   const { data, error } = await supabase
     .from('users')
     .upsert(
-      { line_user_id: lineUserId, is_premium: true, premium_until: premiumUntil, storage_quota_bytes: newQuota, updated_at: new Date().toISOString() },
+      { line_user_id: lineUserId, is_premium: true, premium_until: premiumUntil, updated_at: new Date().toISOString() },
       { onConflict: 'line_user_id' }
     )
     .select()
